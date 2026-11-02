@@ -26,16 +26,28 @@ jobs:
       stable_version: ${{ steps.metadata.outputs.stable_version }}
       deb_version: ${{ steps.metadata.outputs.deb_version }}
       rpm_release: ${{ steps.metadata.outputs.rpm_release }}
+      macos_signing_available: ${{ steps.metadata.outputs.macos_signing_available }}
+      android_signing_available: ${{ steps.metadata.outputs.android_signing_available }}
+      ios_signing_available: ${{ steps.metadata.outputs.ios_signing_available }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - name: Resolve Canary metadata
+      - name: Resolve Canary metadata and signing availability
         id: metadata
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           git fetch --force origin refs/tags/Canary:refs/tags/Canary
@@ -60,6 +72,42 @@ jobs:
             echo "rpm_release=2.canary.${GITHUB_RUN_NUMBER}.g${GITHUB_SHA:0:12}"
           } >> "$GITHUB_OUTPUT"
 
+          check_signing_secrets() {
+            local target=$1 missing_policy=$2 name
+            shift 2
+            local missing=()
+            for name in "$@"; do
+              if [[ -z "${!name}" ]]; then
+                missing+=("$name")
+              fi
+            done
+            if [[ ${#missing[@]} -eq 0 ]]; then
+              echo "${target}_signing_available=true" >> "$GITHUB_OUTPUT"
+              echo "${target} signing secrets: available ($#/$#)."
+            else
+              echo "${target}_signing_available=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::${target} signing secrets: missing ${#missing[@]}/$#: ${missing[*]}. ${missing_policy}"
+            fi
+          }
+
+          check_signing_secrets macos "Building unsigned macOS artifacts; skipping the full Canary release." \
+            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD \
+            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8
+          check_signing_secrets android "Skipping Android artifacts and the full Canary release." \
+            ANDROID_KEY_BASE64 ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
+          check_signing_secrets ios "Skipping iOS artifacts and the full Canary release." \
+            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8
+
+  ohos:
+    needs: prepare
+    uses: ./.github/workflows/ohos.yml
+    with:
+      architectures: '["aarch64"]'
+      package_version: ${{ needs.prepare.outputs.stable_version }}
+      release_id: ${{ needs.prepare.outputs.asset_time }}-canary
+      build_branch: dev
+      commit: ${{ github.sha }}
+
   desktop:
     needs: prepare
     strategy:
@@ -69,42 +117,36 @@ jobs:
           - platform: windows-latest
             target_args: ""
             artifact_prefix: ""
-            portable: true
-            portable_name: windows-x64
+            cache_key: windows-x64
           - platform: windows-latest
             target_args: --debug --bundles nsis --features devtools-pilot
             artifact_prefix: debug-
-            portable: false
           - platform: macos-latest
             target_args: --target x86_64-apple-darwin
             artifact_prefix: ""
-            portable: false
+            cache_key: macos-x64
           - platform: macos-latest
             target_args: --target x86_64-apple-darwin --debug --bundles dmg --features devtools-pilot
             artifact_prefix: debug-
-            portable: false
           - platform: macos-latest
             target_args: --target aarch64-apple-darwin
             artifact_prefix: ""
-            portable: false
+            cache_key: macos-arm64
           - platform: macos-latest
             target_args: --target aarch64-apple-darwin --debug --bundles dmg --features devtools-pilot
             artifact_prefix: debug-
-            portable: false
           - platform: ubuntu-22.04
             target_args: --bundles appimage,deb,rpm
             artifact_prefix: ""
-            portable: true
-            portable_name: linux-x64
+            cache_key: linux-x64
           - platform: ubuntu-22.04-arm
             target_args: --bundles deb,rpm
             artifact_prefix: ""
-            portable: true
-            portable_name: linux-arm64
+            cache_key: linux-arm64
 
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Linux dependencies
         if: startsWith(matrix.platform, 'ubuntu-22.04')
@@ -120,8 +162,10 @@ jobs:
           targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: swatinem/rust-cache@v2
+        if: matrix.cache_key
         with:
           workspaces: "src-tauri -> target"
+          shared-key: release-${{ matrix.cache_key }}
 
       - uses: pnpm/setup@v2
         with:
@@ -148,22 +192,9 @@ jobs:
             > "$config_path"
           echo "config_path=$config_path" >> "$GITHUB_OUTPUT"
 
-      - name: Detect Apple signing secrets
-        id: apple-signing
-        shell: bash
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-        run: |
-          if [ -n "${APPLE_CERTIFICATE}" ]; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Apple signing secrets are unavailable; macOS bundles are built unsigned."
-          fi
-
       - name: Setup macOS signing and notarization
         # Forks without Apple signing secrets build unsigned bundles instead of failing.
-        if: matrix.platform == 'macos-latest' && steps.apple-signing.outputs.available == 'true'
+        if: matrix.platform == 'macos-latest' && needs.prepare.outputs.macos_signing_available == 'true'
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -177,36 +208,97 @@ jobs:
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          APPLE_API_ISSUER: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_API_ISSUER || '' }}
-          APPLE_API_KEY: ${{ matrix.platform == 'macos-latest' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_ISSUER: ${{ matrix.platform == 'macos-latest' && needs.prepare.outputs.macos_signing_available == 'true' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY: ${{ matrix.platform == 'macos-latest' && needs.prepare.outputs.macos_signing_available == 'true' && secrets.APPLE_API_KEY || '' }}
         with:
           projectPath: src-tauri/crates/tauritavern
           tauriScript: node ../../../scripts/tauri-app.mjs
           args: >-
             ${{ startsWith(matrix.platform, 'ubuntu-22.04') && format('{0} --config {1}', matrix.target_args, steps.linux-version.outputs.config_path) || matrix.target_args }}
-            ${{ matrix.artifact_prefix == 'debug-' && format('--config "{0}/src-tauri/crates/tauritavern/tauri.pilot.conf.json"', github.workspace) || '' }}
           uploadWorkflowArtifacts: true
           uploadUpdaterJson: false
           uploadUpdaterSignatures: false
           workflowArtifactNamePattern: 'TauriTavern-${{ needs.prepare.outputs.asset_time }}-canary-${{ matrix.artifact_prefix }}[platform]-[arch]-[bundle]'
 
+  portable:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            name: windows-x64
+          - platform: ubuntu-22.04
+            name: linux-x64
+          - platform: ubuntu-22.04-arm
+            name: linux-arm64
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux dependencies
+        if: startsWith(matrix.platform, 'ubuntu-22.04')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libdbus-1-dev libwebkit2gtk-4.1-dev librsvg2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Restores the desktop release cache; `name` must equal that entry's `cache_key`.
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: release-${{ matrix.name }}
+          save-if: false
+
+      - uses: pnpm/setup@v2
+        with:
+          runtime: node@22
+          cache: true
+          install: false
+
+      - run: pnpm install --frozen-lockfile
+
       - name: Build portable binary
-        if: matrix.portable
-        run: node scripts/build-portable.mjs --skip-web-build --output-dir portable
+        run: node scripts/build-portable.mjs --output-dir portable
 
       - name: Upload portable binary
-        if: matrix.portable
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: TauriTavern-${{ needs.prepare.outputs.asset_time }}-canary-${{ matrix.portable_name }}-portable
+          name: TauriTavern-${{ needs.prepare.outputs.asset_time }}-canary-${{ matrix.name }}-portable
           path: portable/*
+          if-no-files-found: error
+
+  web:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/setup@v2
+        with:
+          runtime: node@22
+          cache: true
+          install: false
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm web:build
+
+      - name: Archive web frontend
+        working-directory: src
+        run: zip -qr ../web.zip .
+
+      - name: Upload web frontend
+        uses: actions/upload-artifact@v7
+        with:
+          name: TauriTavern-${{ needs.prepare.outputs.asset_time }}-canary-web
+          path: web.zip
           if-no-files-found: error
 
   mobile:
     needs: prepare
-    outputs:
-      # Uniform across the mobile matrix: publish needs the full iOS-inclusive release set.
-      apple_available: ${{ steps.mobile-secrets.outputs.apple_available }}
     strategy:
       fail-fast: false
       matrix:
@@ -214,57 +306,33 @@ jobs:
           - mobile: android
             platform: ubuntu-latest
             args: --verbose --apk --split-per-abi --target aarch64 armv7
+            signing_available: ${{ needs.prepare.outputs.android_signing_available }}
           - mobile: ios
             platform: macos-latest
             args: --verbose
+            signing_available: ${{ needs.prepare.outputs.ios_signing_available }}
 
     concurrency:
       group: ${{ matrix.mobile == 'ios' && 'tauritavern-public-testflight-build' || format('{0}-{1}-{2}', github.workflow, github.run_id, matrix.mobile) }}
       cancel-in-progress: false
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Detect mobile signing secrets
-        id: mobile-secrets
-        shell: bash
-        env:
-          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
-          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
-          MOBILE: ${{ matrix.mobile }}
-        run: |
-          apple_available=false
-          target_available=false
-          if [ -n "${APPLE_API_KEY_P8}" ]; then
-            apple_available=true
-          fi
-          if [ "${MOBILE}" = "android" ] && [ -n "${ANDROID_KEY_BASE64}" ]; then
-            target_available=true
-          fi
-          if [ "${MOBILE}" = "ios" ] && [ "${apple_available}" = "true" ]; then
-            target_available=true
-          fi
-          if [ "${target_available}" = "false" ]; then
-            echo "::warning::Signing secrets for ${MOBILE} are unavailable; skipping ${MOBILE} bundles."
-          fi
-          {
-            echo "apple_available=${apple_available}"
-            echo "target_available=${target_available}"
-          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        if: matrix.signing_available == 'true'
 
       - name: Install Android host dependencies
-        if: matrix.mobile == 'android' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'android' && matrix.signing_available == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev
 
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.signing_available == 'true'
         with:
           targets: ${{ matrix.mobile == 'android' && 'aarch64-linux-android,armv7-linux-androideabi' || 'aarch64-apple-ios' }}
 
       - name: Setup JDK
-        if: matrix.mobile == 'android' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'android' && matrix.signing_available == 'true'
         uses: actions/setup-java@v5
         with:
           java-version: "21"
@@ -275,13 +343,13 @@ jobs:
             src-tauri/crates/tauritavern/gen/android/**/gradle-wrapper.properties
 
       - name: Setup Android SDK
-        if: matrix.mobile == 'android' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'android' && matrix.signing_available == 'true'
         uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
 
       - name: Setup Android NDK
-        if: matrix.mobile == 'android' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'android' && matrix.signing_available == 'true'
         id: setup-ndk
         uses: nttld/setup-ndk@v1
         with:
@@ -289,7 +357,7 @@ jobs:
           link-to-sdk: true
 
       - name: Configure Android compiler
-        if: matrix.mobile == 'android' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'android' && matrix.signing_available == 'true'
         shell: bash
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
@@ -306,22 +374,22 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - uses: swatinem/rust-cache@v2
-        if: steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.signing_available == 'true'
         with:
           workspaces: "src-tauri -> target"
 
       - uses: pnpm/setup@v2
-        if: steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.signing_available == 'true'
         with:
           runtime: node@22
           cache: true
           install: false
 
       - run: pnpm install --frozen-lockfile
-        if: steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.signing_available == 'true'
 
       - name: Prepare public TestFlight build identity
-        if: matrix.mobile == 'ios' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'ios' && matrix.signing_available == 'true'
         id: testflight-config
         shell: bash
         run: |
@@ -336,23 +404,32 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Setup Android signing
-        if: matrix.mobile == 'android' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'android' && matrix.signing_available == 'true'
         shell: bash
+        working-directory: src-tauri/crates/tauritavern/gen/android
+        env:
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
         run: |
-          cd src-tauri/crates/tauritavern/gen/android
-          echo "keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}" > keystore.properties
-          echo "password=${{ secrets.ANDROID_KEY_PASSWORD }}" >> keystore.properties
-          base64 -d <<< "${{ secrets.ANDROID_KEY_BASE64 }}" > "$RUNNER_TEMP/keystore.jks"
-          echo "storeFile=$RUNNER_TEMP/keystore.jks" >> keystore.properties
+          set -euo pipefail
+          umask 077
+          printf '%s' "$ANDROID_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/keystore.jks"
+          {
+            printf 'keyAlias=%s\n' "$ANDROID_KEY_ALIAS"
+            printf 'password=%s\n' "$ANDROID_KEY_PASSWORD"
+            printf 'storeFile=%s/keystore.jks\n' "$RUNNER_TEMP"
+          } > keystore.properties
 
       - name: Setup App Store Connect API key
-        if: matrix.mobile == 'ios' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'ios' && matrix.signing_available == 'true'
         shell: bash
         env:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
+          set -euo pipefail
           : "${APPLE_API_ISSUER:?Missing APPLE_API_ISSUER secret}"
           : "${APPLE_API_KEY:?Missing APPLE_API_KEY secret}"
           : "${APPLE_API_KEY_P8:?Missing APPLE_API_KEY_P8 secret}"
@@ -362,11 +439,11 @@ jobs:
           echo "APPLE_API_KEY_PATH=$key_path" >> "$GITHUB_ENV"
 
       - name: Enable HTTP access for standard mobile bundle
-        if: steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.signing_available == 'true'
         run: ./scripts/ci/configure-mobile-http.sh enable "${{ matrix.mobile }}"
 
       - name: Build mobile bundle
-        if: steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.signing_available == 'true'
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -385,11 +462,11 @@ jobs:
           workflowArtifactNamePattern: 'TauriTavern-${{ needs.prepare.outputs.asset_time }}-canary-[platform]-[arch]-[bundle]'
 
       - name: Restore iOS transport security for TestFlight
-        if: matrix.mobile == 'ios' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'ios' && matrix.signing_available == 'true'
         run: ./scripts/ci/configure-mobile-http.sh disable ios
 
       - name: Build public TestFlight IPA
-        if: matrix.mobile == 'ios' && steps.mobile-secrets.outputs.target_available == 'true'
+        if: matrix.mobile == 'ios' && matrix.signing_available == 'true'
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -410,8 +487,7 @@ jobs:
 
   testflight:
     needs: [prepare, publish]
-    # TestFlight distribution needs a successful publish with iOS assets.
-    if: ${{ needs.publish.result == 'success' }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     permissions:
       actions: read
       contents: write
@@ -440,7 +516,7 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -480,7 +556,7 @@ jobs:
             echo "[Full comparison](https://github.com/${GITHUB_REPOSITORY}/compare/${PREVIOUS_SHA}...${GITHUB_SHA})"
           } > fallback.md
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: canary-release-context
           path: |
@@ -497,12 +573,12 @@ jobs:
     outputs:
       final_message: ${{ steps.codex.outputs.final-message }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: canary-release-context
           path: .canary-notes
@@ -535,10 +611,10 @@ jobs:
 
   notes:
     needs: [prepare, notes-context, notes-ai]
-    if: ${{ always() && needs.prepare.result == 'success' && needs.notes-context.result == 'success' }}
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.notes-context.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: canary-release-context
           path: context
@@ -566,7 +642,7 @@ jobs:
             cp context/fallback.md release-notes.md
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: canary-release-notes
           path: release-notes.md
@@ -574,11 +650,20 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [prepare, desktop, mobile, notes]
-    # The full release set includes macOS and iOS artifacts that require Apple
-    # signing secrets. Skip publishing on repositories (forks) without them
-    # instead of failing asset validation.
-    if: ${{ needs.mobile.outputs.apple_available == 'true' && needs.mobile.result == 'success' }}
+    needs: [prepare, desktop, portable, web, mobile, ohos, notes]
+    # Unsigned or skipped targets may succeed, but only the full signed set is publishable.
+    # Wait for experimental HAPs, but publish the other platforms if OHOS fails.
+    if: >-
+      ${{ !cancelled()
+          && needs.prepare.result == 'success'
+          && needs.prepare.outputs.macos_signing_available == 'true'
+          && needs.prepare.outputs.android_signing_available == 'true'
+          && needs.prepare.outputs.ios_signing_available == 'true'
+          && needs.desktop.result == 'success'
+          && needs.portable.result == 'success'
+          && needs.web.result == 'success'
+          && needs.mobile.result == 'success'
+          && needs.notes.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -591,20 +676,20 @@ jobs:
       RPM_RELEASE: ${{ needs.prepare.outputs.rpm_release }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           path: source
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: 'TauriTavern-*-canary-*'
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: canary-release-notes
           path: notes
@@ -668,7 +753,7 @@ jobs:
               --jq '.assets[] | [.id, .name] | @tsv'
           )
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: canary-linux-repository-packages
           path: |
@@ -679,7 +764,7 @@ jobs:
 
   publish-package-repositories:
     needs: [prepare, publish]
-    if: ${{ needs.publish.result == 'success' }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     continue-on-error: true
     runs-on: ubuntu-latest
     permissions:
@@ -701,9 +786,9 @@ jobs:
       LINUX_REPOSITORY_SIGNING_FPR: D609D0B174E0073BB3980A1BEDC6CEF924B6C529
       RELEASE_ASSETS_DIR: dist
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: canary-linux-repository-packages
           path: dist
@@ -753,7 +838,7 @@ jobs:
 
   publish-nix-cache:
     needs: [prepare, publish]
-    if: ${{ needs.publish.result == 'success' }}
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -776,7 +861,7 @@ jobs:
       NIX_CACHE_URL: https://nix-cache.tauritavern.com
       NIX_CACHE_PUBLIC_KEY: nix-cache.tauritavern.com-1:mOl/sCsfndubNIhnLODjA7GPqk1qw5iknbayZLRn92U=
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
 

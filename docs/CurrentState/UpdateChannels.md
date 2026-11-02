@@ -26,13 +26,19 @@ Canary Release 必须是 prerelease；Stable latest 不能是 prerelease。返�
 
 Windows 与 macOS 的 Stable、Canary debug 包均启用 Tauri Pilot；常规 release 构建默认不启用。
 
-`.github/workflows/canary-release.yml` 从 `dev` 的同一提交构建桌面端与移动端，完整产物通过后才更新固定的 `Canary` Release 和 tag。Stable 与 Canary 共用面向用户的产物命名契约：
+`.github/workflows/canary-release.yml` 从 `dev` 的同一提交构建桌面端与移动端，必需产物校验通过后才更新固定的 `Canary` Release 和 tag。实验性的鸿蒙 HAP 在 Stable 与 Canary 中都是可选产物：其他发布条件满足时，鸿蒙构建失败不阻止发布其他平台，只缺少该 HAP，失败体现在本次运行的鸿蒙 job 上。
+
+本 fork 在 `prepare` 中统一检查 macOS、Android 和 iOS 的完整签名凭据，构建与发布共用这些可用性输出，不由 matrix job 的最后一个结果决定。macOS 缺凭据时仍构建 unsigned artifact；Android 或 iOS 缺凭据时跳过对应目标。缺失字段名与跳过原因写入日志，不输出凭据值。
+
+完整 Canary 发布要求三组凭据都可用，并且 `desktop`、`portable`、`web`、`mobile` 和发布说明等必需任务成功。条件不足时只保留已构建的 Actions artifact，不更新 Release 或 tag，也不执行 TestFlight、软件源和 Nix 下游分发；不发布部分平台 Release，不放宽产物校验。凭据存在但无效、签名或构建失败仍按错误传播，可用性检查不保证凭据有效。
+
+Stable 与 Canary 共用面向用户的产物命名契约：
 
 ```text
 TauriTavern-<release-id>-<platform>-<arch>[-<variant>][.<ext>]
 ```
 
-Stable 的 `release-id` 是版本号；Canary 使用 `<YYYYMMDD>-canary`，日期以 `Asia/Shanghai` 计算。平台统一使用 `windows`、`macos`、`linux`、`android`、`ios`，桌面架构统一使用 `x64` / `arm64`，Android 使用标准 ABI 名称。扩展名已经能区分包格式时不重复添加 kind，只有 `setup`、`portable`、`TestFlight` 等必要变体保留后缀；Linux portable 是无扩展名的原生可执行文件。Release 标题使用 `Canary Release <YYYY.MM.DD>`。tag 最后移动到已发布提交，因此客户端不会先看到尚未完成的构建。
+Stable 的 `release-id` 是版本号；Canary 使用 `<YYYYMMDD>-canary`，日期以 `Asia/Shanghai` 计算。平台统一使用 `windows`、`macos`、`linux`、`android`、`ios`、`ohos`，桌面架构统一使用 `x64` / `arm64`，Android 与鸿蒙使用标准 ABI 名称。扩展名已经能区分包格式时不重复添加 kind，只有 `setup`、`portable`、`TestFlight` 等必要变体保留后缀；Linux portable 是无扩展名的原生可执行文件。Release 标题使用 `Canary Release <YYYY.MM.DD>`。tag 最后移动到已发布提交，因此客户端不会先看到尚未完成的构建。
 
 Release notes 先由 Git 历史生成确定性上下文和回退正文。独立的只读 Codex job 使用 `CANARY_CODEX_API_KEY`、`CANARY_CODEX_RESPONSES_ENDPOINT`、`CANARY_CODEX_MODEL` 与 `CANARY_CODEX_EFFORT` secrets 检查实际 diff，再通过项目专用 Skill 撰写中英双语正文。Skill 源文件保存在不会被本地 Codex 自动发现的 `.github/codex/skills/`，CI 只把它们复制到 runner 临时 `CODEX_HOME`。Codex 调用失败或输出不符合结构时直接使用确定性正文，不影响构建和发布。
 
