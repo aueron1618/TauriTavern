@@ -26,9 +26,11 @@ Canary Release 必须是 prerelease；Stable latest 不能是 prerelease。返�
 
 Windows 与 macOS 的 Stable、Canary debug 包均启用 Tauri Pilot；常规 release 构建默认不启用。
 
+`aueron1618/TauriTavern` 的 GitHub Actions 不调度 macOS 或 iOS 构建，包括 PR 检查和 FasTools。Stable 与 Canary 仍要求 Apple 产物才可完整发布；这个 fork 的构建只保留其余平台的 Actions artifacts，不上传 Release 资产、不更新 Canary tag，也不执行 TestFlight 或其他下游分发。
+
 `.github/workflows/canary-release.yml` 从 `dev` 的同一提交构建桌面端与移动端，必需产物校验通过后才更新固定的 `Canary` Release 和 tag。实验性的鸿蒙 HAP 在 Stable 与 Canary 中都是可选产物：其他发布条件满足时，鸿蒙构建失败不阻止发布其他平台，只缺少该 HAP，失败体现在本次运行的鸿蒙 job 上。
 
-本 fork 在 `prepare` 中统一检查 macOS、Android 和 iOS 的完整签名凭据，构建与发布共用这些可用性输出，不由 matrix job 的最后一个结果决定。macOS 缺凭据时仍构建 unsigned artifact；Android 或 iOS 缺凭据时跳过对应目标。缺失字段名与跳过原因写入日志，不输出凭据值。
+Canary 在 `prepare` 中统一检查启用目标的完整签名凭据，构建与发布共用这些可用性输出，不由 matrix job 的最后一个结果决定。macOS 缺凭据时仍构建 unsigned artifact；Android 或 iOS 缺凭据时跳过对应目标。缺失字段名与跳过原因写入日志，不输出凭据值。
 
 完整 Canary 发布要求三组凭据都可用，并且 `desktop`、`portable`、`web`、`mobile` 和发布说明等必需任务成功。条件不足时只保留已构建的 Actions artifact，不更新 Release 或 tag，也不执行 TestFlight、软件源和 Nix 下游分发；不发布部分平台 Release，不放宽产物校验。凭据存在但无效、签名或构建失败仍按错误传播，可用性检查不保证凭据有效。
 

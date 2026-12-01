@@ -28,6 +28,7 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       commit: ${{ steps.release.outputs.commit }}
       previous_sha: ${{ steps.release.outputs.previous_sha }}
+      apple_builds_enabled: ${{ steps.release.outputs.apple_builds_enabled }}
     steps:
       - name: Resolve release tag
         id: tag
@@ -52,6 +53,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+          BUILD_APPLE: ${{ github.repository != 'aueron1618/TauriTavern' }}
         run: |
           set -euo pipefail
           release_json=$(gh release view "$RELEASE_TAG" \
@@ -77,38 +79,29 @@ jobs:
             echo "version=$version"
             echo "commit=$commit"
             echo "previous_sha=$previous_sha"
+            echo "apple_builds_enabled=$BUILD_APPLE"
           } >> "$GITHUB_OUTPUT"
+          if [[ "$BUILD_APPLE" != true ]]; then
+            echo "::notice::Skipping macOS, iOS and full Stable publication in this fork; other builds produce Actions artifacts."
+          fi
 
   desktop:
     needs: prepare
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows-latest
-            target_args: ""
-            artifact_prefix: ""
-          - platform: windows-latest
-            target_args: --debug --bundles nsis --features devtools-pilot
-            artifact_prefix: debug-
-          - platform: macos-latest
-            target_args: --target x86_64-apple-darwin
-            artifact_prefix: ""
-          - platform: macos-latest
-            target_args: --target x86_64-apple-darwin --debug --bundles dmg --features devtools-pilot
-            artifact_prefix: debug-
-          - platform: macos-latest
-            target_args: --target aarch64-apple-darwin
-            artifact_prefix: ""
-          - platform: macos-latest
-            target_args: --target aarch64-apple-darwin --debug --bundles dmg --features devtools-pilot
-            artifact_prefix: debug-
-          - platform: ubuntu-22.04
-            target_args: --bundles appimage,deb,rpm
-            artifact_prefix: ""
-          - platform: ubuntu-22.04-arm
-            target_args: --bundles deb,rpm
-            artifact_prefix: ""
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"platform":"windows-latest","target_args":"","artifact_prefix":""},
+             {"platform":"windows-latest","target_args":"--debug --bundles nsis --features devtools-pilot","artifact_prefix":"debug-"},
+             {"platform":"ubuntu-22.04","target_args":"--bundles appimage,deb,rpm","artifact_prefix":""},
+             {"platform":"ubuntu-22.04-arm","target_args":"--bundles deb,rpm","artifact_prefix":""}',
+            needs.prepare.outputs.apple_builds_enabled == 'true' &&
+            ',{"platform":"macos-latest","target_args":"--target x86_64-apple-darwin","artifact_prefix":""},
+              {"platform":"macos-latest","target_args":"--target x86_64-apple-darwin --debug --bundles dmg --features devtools-pilot","artifact_prefix":"debug-"},
+              {"platform":"macos-latest","target_args":"--target aarch64-apple-darwin","artifact_prefix":""},
+              {"platform":"macos-latest","target_args":"--target aarch64-apple-darwin --debug --bundles dmg --features devtools-pilot","artifact_prefix":"debug-"}' || ''
+          )) }}
 
     runs-on: ${{ matrix.platform }}
     env:
@@ -297,13 +290,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - mobile: android
-            platform: ubuntu-latest
-            args: --verbose --apk --split-per-abi --target aarch64 armv7
-          - mobile: ios
-            platform: xcode-27
-            args: --verbose
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"mobile":"android","platform":"ubuntu-latest","args":"--verbose --apk --split-per-abi --target aarch64 armv7"}',
+            needs.prepare.outputs.apple_builds_enabled == 'true' &&
+            ',{"mobile":"ios","platform":"xcode-27","args":"--verbose"}' || ''
+          )) }}
 
     concurrency:
       group: ${{ matrix.mobile == 'ios' && 'tauritavern-public-testflight-build' || format('{0}-{1}-{2}', github.workflow, github.run_id, matrix.mobile) }}
@@ -509,7 +501,14 @@ jobs:
   publish-release:
     needs: [prepare, desktop, portable, web, mobile, ohos]
     # Wait for experimental HAPs, but publish the other platforms if OHOS fails.
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.desktop.result == 'success' && needs.portable.result == 'success' && needs.web.result == 'success' && needs.mobile.result == 'success' }}
+    if: >-
+      ${{ !cancelled()
+          && needs.prepare.result == 'success'
+          && needs.prepare.outputs.apple_builds_enabled == 'true'
+          && needs.desktop.result == 'success'
+          && needs.portable.result == 'success'
+          && needs.web.result == 'success'
+          && needs.mobile.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       actions: read

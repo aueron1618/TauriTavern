@@ -26,6 +26,7 @@ jobs:
       stable_version: ${{ steps.metadata.outputs.stable_version }}
       deb_version: ${{ steps.metadata.outputs.deb_version }}
       rpm_release: ${{ steps.metadata.outputs.rpm_release }}
+      apple_builds_enabled: ${{ steps.metadata.outputs.apple_builds_enabled }}
       macos_signing_available: ${{ steps.metadata.outputs.macos_signing_available }}
       android_signing_available: ${{ steps.metadata.outputs.android_signing_available }}
       ios_signing_available: ${{ steps.metadata.outputs.ios_signing_available }}
@@ -39,6 +40,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILD_APPLE: ${{ github.repository != 'aueron1618/TauriTavern' }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
@@ -70,6 +72,7 @@ jobs:
             echo "stable_version=$stable_version"
             echo "deb_version=${stable_version}+canary.${GITHUB_RUN_NUMBER}.g${GITHUB_SHA:0:12}"
             echo "rpm_release=2.canary.${GITHUB_RUN_NUMBER}.g${GITHUB_SHA:0:12}"
+            echo "apple_builds_enabled=$BUILD_APPLE"
           } >> "$GITHUB_OUTPUT"
 
           check_signing_secrets() {
@@ -90,13 +93,17 @@ jobs:
             fi
           }
 
-          check_signing_secrets macos "Building unsigned macOS artifacts; skipping the full Canary release." \
-            APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD \
-            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8
+          if [[ "$BUILD_APPLE" == true ]]; then
+            check_signing_secrets macos "Building unsigned macOS artifacts; skipping the full Canary release." \
+              APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD KEYCHAIN_PASSWORD \
+              APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8
+            check_signing_secrets ios "Skipping iOS artifacts and the full Canary release." \
+              APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8
+          else
+            echo "::notice::Skipping macOS, iOS and full Canary publication in this fork; other builds produce Actions artifacts."
+          fi
           check_signing_secrets android "Skipping Android artifacts and the full Canary release." \
             ANDROID_KEY_BASE64 ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD
-          check_signing_secrets ios "Skipping iOS artifacts and the full Canary release." \
-            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_P8
 
   ohos:
     needs: prepare
@@ -113,36 +120,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows-latest
-            target_args: ""
-            artifact_prefix: ""
-            cache_key: windows-x64
-          - platform: windows-latest
-            target_args: --debug --bundles nsis --features devtools-pilot
-            artifact_prefix: debug-
-          - platform: macos-latest
-            target_args: --target x86_64-apple-darwin
-            artifact_prefix: ""
-            cache_key: macos-x64
-          - platform: macos-latest
-            target_args: --target x86_64-apple-darwin --debug --bundles dmg --features devtools-pilot
-            artifact_prefix: debug-
-          - platform: macos-latest
-            target_args: --target aarch64-apple-darwin
-            artifact_prefix: ""
-            cache_key: macos-arm64
-          - platform: macos-latest
-            target_args: --target aarch64-apple-darwin --debug --bundles dmg --features devtools-pilot
-            artifact_prefix: debug-
-          - platform: ubuntu-22.04
-            target_args: --bundles appimage,deb,rpm
-            artifact_prefix: ""
-            cache_key: linux-x64
-          - platform: ubuntu-22.04-arm
-            target_args: --bundles deb,rpm
-            artifact_prefix: ""
-            cache_key: linux-arm64
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"platform":"windows-latest","target_args":"","artifact_prefix":"","cache_key":"windows-x64"},
+             {"platform":"windows-latest","target_args":"--debug --bundles nsis --features devtools-pilot","artifact_prefix":"debug-"},
+             {"platform":"ubuntu-22.04","target_args":"--bundles appimage,deb,rpm","artifact_prefix":"","cache_key":"linux-x64"},
+             {"platform":"ubuntu-22.04-arm","target_args":"--bundles deb,rpm","artifact_prefix":"","cache_key":"linux-arm64"}',
+            needs.prepare.outputs.apple_builds_enabled == 'true' &&
+            ',{"platform":"macos-latest","target_args":"--target x86_64-apple-darwin","artifact_prefix":"","cache_key":"macos-x64"},
+              {"platform":"macos-latest","target_args":"--target x86_64-apple-darwin --debug --bundles dmg --features devtools-pilot","artifact_prefix":"debug-"},
+              {"platform":"macos-latest","target_args":"--target aarch64-apple-darwin","artifact_prefix":"","cache_key":"macos-arm64"},
+              {"platform":"macos-latest","target_args":"--target aarch64-apple-darwin --debug --bundles dmg --features devtools-pilot","artifact_prefix":"debug-"}' || ''
+          )) }}
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -302,15 +291,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - mobile: android
-            platform: ubuntu-latest
-            args: --verbose --apk --split-per-abi --target aarch64 armv7
-            signing_available: ${{ needs.prepare.outputs.android_signing_available }}
-          - mobile: ios
-            platform: xcode-27
-            args: --verbose
-            signing_available: ${{ needs.prepare.outputs.ios_signing_available }}
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            format('{{"mobile":"android","platform":"ubuntu-latest","args":"--verbose --apk --split-per-abi --target aarch64 armv7","signing_available":"{0}"}}',
+              needs.prepare.outputs.android_signing_available),
+            needs.prepare.outputs.apple_builds_enabled == 'true' &&
+            format(',{{"mobile":"ios","platform":"xcode-27","args":"--verbose","signing_available":"{0}"}}',
+              needs.prepare.outputs.ios_signing_available) || ''
+          )) }}
 
     concurrency:
       group: ${{ matrix.mobile == 'ios' && 'tauritavern-public-testflight-build' || format('{0}-{1}-{2}', github.workflow, github.run_id, matrix.mobile) }}
@@ -519,6 +507,7 @@ jobs:
 
   notes-context:
     needs: prepare
+    if: needs.prepare.outputs.apple_builds_enabled == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -649,6 +638,7 @@ jobs:
     if: >-
       ${{ !cancelled()
           && needs.prepare.result == 'success'
+          && needs.prepare.outputs.apple_builds_enabled == 'true'
           && needs.prepare.outputs.macos_signing_available == 'true'
           && needs.prepare.outputs.android_signing_available == 'true'
           && needs.prepare.outputs.ios_signing_available == 'true'

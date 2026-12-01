@@ -21,13 +21,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: linux
-            os: ubuntu-22.04
-          - name: windows
-            os: windows-latest
-          - name: macos
-            os: macos-latest
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"name":"linux","os":"ubuntu-22.04"},{"name":"windows","os":"windows-latest"}',
+            github.repository != 'aueron1618/TauriTavern' && ',{"name":"macos","os":"macos-latest"}' || ''
+          )) }}
 
     steps:
       - name: Checkout repository
@@ -78,13 +76,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - name: android
-            os: ubuntu-latest
-            target: aarch64-linux-android
-          - name: ios
-            os: macos-latest
-            target: aarch64-apple-ios
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+            '{"name":"android","os":"ubuntu-latest","target":"aarch64-linux-android"}',
+            github.repository != 'aueron1618/TauriTavern' && ',{"name":"ios","os":"macos-latest","target":"aarch64-apple-ios"}' || ''
+          )) }}
 
     steps:
       - name: Checkout repository
